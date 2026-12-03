@@ -1,0 +1,219 @@
+name: Wanwei Buddy Kylin compatibility
+
+on:
+  workflow_dispatch:
+    inputs:
+      brand_config:
+        description: Brand JSON path in the selected source checkout (blank uses Wanwei)
+        default: ''
+        type: string
+      source_ref:
+        description: Source branch or commit
+        default: new-version
+        required: true
+        type: string
+      version:
+        description: Release version (x.y.z)
+        default: '1.0.2'
+        required: true
+        type: string
+      official_release:
+        description: Official release identity
+        default: false
+        type: boolean
+  workflow_call:
+    secrets:
+      SOURCE_REPO_SSH_KEY:
+        description: Read-only source checkout key
+        required: true
+    inputs:
+      brand_config:
+        default: ''
+        type: string
+      source_ref:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      official_release:
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-kylin:
+    name: Kylin ${{ matrix.arch }} (glibc 2.31 / WebKit 4.0)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:20.04
+    timeout-minutes: 120
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      DSH_BRAND_CONFIG: ${{ inputs.brand_config }}
+      DSH_RELEASE_VERSION: ${{ inputs.version }}
+      DSH_RELEASE_OFFICIAL: ${{ inputs.official_release }}
+      DSH_DESKTOP_SERVER_URL: ${{ vars.DSH_ONEAPI_URL || 'http://ac.zjugis.com:3300' }}
+      DSH_TELEMETRY_DISABLED: '1'
+      APPIMAGE_EXTRACT_AND_RUN: '1'
+      NO_STRIP: '1'
+      TAURI_TRAY: appindicator
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install old Linux build baseline
+        run: |
+          apt-get update
+          apt-get install --yes build-essential binutils ca-certificates curl git openssh-client pkg-config xz-utils \
+            libwebkit2gtk-4.0-dev libgtk-3-dev libappindicator3-dev libssl-dev librsvg2-dev \
+            libxdo-dev libfuse2 musl patchelf desktop-file-utils squashfs-tools zsync \
+            xdg-utils file wget xvfb xauth dbus-x11 xdotool python3
+          case "$(uname -m)" in
+            x86_64) node_arch=x64; library_arch=x86_64-linux-gnu ;;
+            aarch64) node_arch=arm64; library_arch=aarch64-linux-gnu ;;
+            *) exit 1 ;;
+          esac
+          curl --fail --location --output /tmp/node.tar.xz "https://nodejs.org/dist/v22.19.0/node-v22.19.0-linux-$node_arch.tar.xz"
+          tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1
+          npm install --global corepack@0.34.0
+          corepack enable
+          corepack prepare pnpm@11.7.0 --activate
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh
+          sh /tmp/rustup.sh -y --profile minimal --default-toolchain 1.100.0
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          ln -sf "/lib/ld-musl-$(uname -m).so.1" "/usr/lib/$library_arch/libc.musl-$(uname -m).so.1"
+          ldconfig
+
+      - uses: actions/checkout@v6
+        with:
+          repository: jinmatao666/dsh_new_dsk
+          ssh-key: ${{ secrets.SOURCE_REPO_SSH_KEY }}
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+
+      - name: Trust mounted checkout and verify source metadata
+        run: |
+          # checkout configures trust in a temporary HOME; shell steps use the container HOME.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git rev-parse --verify HEAD
+          git status --porcelain
+
+      - name: Install pinned Tauri 1 CLI
+        run: |
+          if ! cargo tauri --version 2>/dev/null | grep -q '1.6.3'; then
+            cargo install tauri-cli --version 1.6.3 --locked
+          fi
+
+      - name: Install workspace and build shared business runtime
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir products/wanwei-desktop run check:identity
+          pnpm --dir products/wanwei-desktop run dev:prepare
+          pnpm --dir products/wanwei-desktop run prepare:runtime
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm --dir products/wanwei-desktop run check:runtime
+          node --test products/wanwei-desktop/scripts/kylin.test.mjs
+          node products/wanwei-desktop/scripts/prepare-kylin.mjs
+
+      - name: Compile and test Kylin shell
+        id: compile
+        working-directory: products/wanwei-desktop/src-kylin
+        run: |
+          python3 test-baseline.py
+          cargo test --locked --all-targets
+          cargo build --locked
+          python3 smoke.py
+          cargo build --locked --release --features custom-protocol
+          python3 check-baseline.py --arch '${{ matrix.arch }}' --report baseline-runtime.json \
+            target/release/wanwei-buddy-kylin resources
+
+      - name: Prepare clean installer outputs
+        working-directory: products/wanwei-desktop/src-kylin
+        run: |
+          rm -rf target/release/bundle target/kylin-installers
+          mkdir -p target/kylin-installers/deb target/kylin-installers/appimage
+
+      - name: Build and audit Kylin DEB
+        id: deb
+        working-directory: products/wanwei-desktop/src-kylin
+        run: |
+          set -o pipefail
+          cargo tauri build --verbose --verbose --config tauri.runner.conf.json --bundles deb -- --locked 2>&1 | tee build-deb.log
+          python3 check-installers.py --arch '${{ matrix.arch }}' --format deb 2>&1 | tee -a build-deb.log
+          for installer in target/release/bundle/deb/*.deb; do
+            filename="$(basename "$installer")"
+            cp "$installer" "target/kylin-installers/deb/${filename%.*}-kylin.${filename##*.}"
+          done
+
+      - name: Upload audited Kylin DEB
+        if: ${{ !cancelled() && steps.deb.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: wanwei-buddy-${{ inputs.version }}-kylin-${{ matrix.arch }}-deb
+          path: products/wanwei-desktop/src-kylin/target/kylin-installers/deb/*.deb
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Build and audit Kylin AppImage
+        id: appimage
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        working-directory: products/wanwei-desktop/src-kylin
+        run: |
+          set -o pipefail
+          if cargo tauri build --verbose --verbose --config tauri.runner.conf.json --bundles appimage -- --locked 2>&1 | tee build-appimage.log; then
+            :
+          else
+            status=$?
+            if [[ '${{ matrix.arch }}' != arm64 ]] || ! grep -Fq 'More than one architectures were found of the AppDir source directory' build-appimage.log; then
+              exit "$status"
+            fi
+            bundle=target/release/bundle/appimage
+            grep -Fxq 'export ARCH=aarch64' "$bundle/build_appimage.sh"
+            packaging_command=$(tail -n 1 "$bundle/build_appimage.sh")
+            [[ "$packaging_command" == OUTPUT=*'/linuxdeploy-${linuxdeploy_arch}.AppImage" --appimage-extract-and-run --appdir '*' --output appimage' ]]
+            # AppImageKit 5735cc5 accepts arm_aarch64; Tauri's generated script exports aarch64.
+            echo 'Retrying final ARM64 AppImage packaging with ARCH=arm_aarch64' | tee -a build-appimage.log
+            (
+              cd "$bundle"
+              ARCH=arm_aarch64 linuxdeploy_arch=aarch64 gst_plugin= bash -e -o pipefail -c "$packaging_command"
+            ) 2>&1 | tee -a build-appimage.log
+          fi
+          python3 check-installers.py --arch '${{ matrix.arch }}' --format appimage 2>&1 | tee -a build-appimage.log
+          for installer in target/release/bundle/appimage/*.AppImage; do
+            filename="$(basename "$installer")"
+            cp "$installer" "target/kylin-installers/appimage/${filename%.*}-kylin.${filename##*.}"
+          done
+
+      - name: Upload audited Kylin AppImage
+        if: ${{ !cancelled() && steps.appimage.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: wanwei-buddy-${{ inputs.version }}-kylin-${{ matrix.arch }}-appimage
+          path: products/wanwei-desktop/src-kylin/target/kylin-installers/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        with:
+          name: wanwei-kylin-evidence-${{ inputs.version }}-${{ matrix.arch }}
+          path: |
+            products/wanwei-desktop/src-kylin/baseline-*.json
+            products/wanwei-desktop/src-kylin/build-*.log
+            products/wanwei-desktop/src-kylin/target/release/bundle/appimage/build_appimage.sh
+            products/wanwei-desktop/src-kylin/smoke.log
+            products/wanwei-desktop/src-kylin/Cargo.lock
+          if-no-files-found: warn
+          retention-days: 1

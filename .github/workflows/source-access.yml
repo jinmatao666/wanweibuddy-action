@@ -1,0 +1,57 @@
+name: Verify source access
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Source branch, tag, or commit
+        default: new-version
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check source credential configuration
+        shell: bash
+        env:
+          SOURCE_SSH_KEY: ${{ secrets.SOURCE_REPO_SSH_KEY }}
+          SOURCE_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+        run: |
+          if [ -z "$SOURCE_SSH_KEY" ] && [ -z "$SOURCE_TOKEN" ]; then
+            echo '::error::Configure SOURCE_REPO_SSH_KEY or SOURCE_REPO_TOKEN in this repository first.'
+            exit 1
+          fi
+          if [ -n "$SOURCE_SSH_KEY" ]; then
+            key_file="$(mktemp)"
+            trap 'rm -f "$key_file"' EXIT
+            printf '%s\n' "$SOURCE_SSH_KEY" > "$key_file"
+            echo 'Configured source key public fingerprint:'
+            ssh-keygen -y -f "$key_file" | ssh-keygen -lf -
+          fi
+
+      - uses: actions/checkout@v6
+        with:
+          repository: jinmatao666/dsh_new_dsk
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.SOURCE_REPO_SSH_KEY }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN || github.token }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify source layout and record version
+        shell: bash
+        run: |
+          test -f pnpm-lock.yaml
+          test -f products/wanwei-desktop/package.json
+          test -f products/wanwei-desktop/scripts/prepare-runner-config.mjs
+          {
+            echo '## Source access verified'
+            echo 'Source repository: jinmatao666/dsh_new_dsk'
+            printf 'Source commit: `%s`\n' "$(git rev-parse HEAD)"
+          } >> "$GITHUB_STEP_SUMMARY"
