@@ -3,6 +3,11 @@ name: Wanwei Buddy Kylin compatibility
 on:
   workflow_dispatch:
     inputs:
+      server_url:
+        description: 服务 URL（可选，留空沿用默认地址）
+        required: false
+        default: ''
+        type: string
       brand_config:
         description: Brand JSON path in the selected source checkout (blank uses Wanwei)
         default: ''
@@ -27,6 +32,9 @@ on:
         description: Read-only source checkout key
         required: true
     inputs:
+      server_url:
+        default: ''
+        type: string
       brand_config:
         default: ''
         type: string
@@ -62,7 +70,7 @@ jobs:
       DSH_BRAND_CONFIG: ${{ inputs.brand_config }}
       DSH_RELEASE_VERSION: ${{ inputs.version }}
       DSH_RELEASE_OFFICIAL: ${{ inputs.official_release }}
-      DSH_DESKTOP_SERVER_URL: ${{ vars.DSH_ONEAPI_URL || 'http://ac.zjugis.com:3300' }}
+      DSH_DESKTOP_SERVER_URL: ${{ inputs.server_url || vars.DSH_ONEAPI_URL || 'http://ac.zjugis.com:3300' }}
       DSH_TELEMETRY_DISABLED: '1'
       APPIMAGE_EXTRACT_AND_RUN: '1'
       NO_STRIP: '1'
