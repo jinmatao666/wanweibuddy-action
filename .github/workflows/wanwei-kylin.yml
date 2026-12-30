@@ -159,6 +159,22 @@ jobs:
         run: |
           set -o pipefail
           cargo tauri build --verbose --verbose --config tauri.runner.conf.json --bundles deb -- --locked 2>&1 | tee build-deb.log
+          # Tauri 1 derives the Debian package identifier from the display name.
+          installers=(target/release/bundle/deb/*.deb)
+          if [[ ${#installers[@]} -ne 1 || ! -f "${installers[0]}" ]]; then
+            echo 'Expected exactly one Kylin DEB' | tee -a build-deb.log
+            exit 1
+          fi
+          installer=${installers[0]}
+          staging=$(mktemp -d "$(dirname "$installer")/.repack.XXXXXX")
+          trap 'rm -rf -- "$staging"' EXIT
+          {
+            dpkg-deb --raw-extract "$installer" "$staging/package" &&
+            sed -i 's/^Package:.*/Package: wanwei-buddy/' "$staging/package/DEBIAN/control" &&
+            dpkg-deb --build "$staging/package" "$staging/repacked.deb" &&
+            test "$(dpkg-deb -f "$staging/repacked.deb" Package)" = wanwei-buddy &&
+            mv -- "$staging/repacked.deb" "$installer"
+          } 2>&1 | tee -a build-deb.log
           python3 check-installers.py --arch '${{ matrix.arch }}' --format deb 2>&1 | tee -a build-deb.log
           for installer in target/release/bundle/deb/*.deb; do
             filename="$(basename "$installer")"
